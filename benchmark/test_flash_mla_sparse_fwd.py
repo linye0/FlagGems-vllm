@@ -287,8 +287,11 @@ def test_flash_mla_sparse_fwd():
     flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
     reason="MetaX C550 required",
 )
-@pytest.mark.parametrize("rows", [1, 7])
-def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(rows):
+@pytest.mark.parametrize(
+    "rows,key_length",
+    [(1, 2048), (7, 2048), (32, 1024), (32, 2048), (64, 1024), (64, 2048)],
+)
+def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(rows, key_length):
     if "c550" not in torch.cuda.get_device_name().lower():
         pytest.skip("MetaX C550 required")
     native = pytest.importorskip("flash_mla.flash_mla_interface")
@@ -309,7 +312,7 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(rows):
         dtype=torch.int32,
         generator=generator,
     )
-    length = torch.full((rows,), 2048, device=device, dtype=torch.int32)
+    length = torch.full((rows,), key_length, device=device, dtype=torch.int32)
     sink = torch.randn((8,), device=device, generator=generator)
     padded_q = torch.zeros((rows, 64, 576), device=device, dtype=q.dtype)
     padded_sink = torch.full((64,), -torch.inf, device=device)
@@ -322,13 +325,14 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(rows):
         )
         return out[:, :8].contiguous(), maximum[:, :8], lse[:, :8]
 
-    def split_hq8():
+    def flaggems_hq8():
         return flaggems_vllm.flash_mla_sparse_fwd(
             q, kv, indices, 0.0625, attn_sink=sink, topk_length=length
         )
 
     ref_ms = triton.testing.do_bench_cudagraph(native_hq8)
-    split_ms = triton.testing.do_bench_cudagraph(split_hq8)
+    flaggems_ms = triton.testing.do_bench_cudagraph(flaggems_hq8)
     print(
-        f"MetaX HQ8 B{rows}: native={ref_ms:.4f} ms split={split_ms:.4f} ms speedup={ref_ms / split_ms:.2f}"
+        f"MetaX HQ8 B{rows} K{key_length}: native={ref_ms:.4f} ms FlagGems={flaggems_ms:.4f} ms "
+        f"speedup={ref_ms / flaggems_ms:.2f}"
     )
