@@ -156,6 +156,7 @@ def _split_merge(
     HAVE_SINK: tl.constexpr,
     WIDTH: tl.constexpr,
     SKIP_EMPTY: tl.constexpr,
+    PREFILL_ROUNDING: tl.constexpr = False,
 ):
     row = tl.program_id(2)
     head = tl.program_id(1)
@@ -183,9 +184,18 @@ def _split_merge(
         merged_anchor = tl.maximum(anchor, safe_sink)
         key_factor = tl.exp(anchor - merged_anchor)
         normalizer = denominator * key_factor + tl.exp(safe_sink - merged_anchor)
-        result = tl.where(
-            active & (sink != float("inf")), numerator * key_factor / normalizer, 0.0
-        )
+        if PREFILL_ROUNDING:
+            # Use the prefill normalization order when its exponentials fit in FP32.
+            norm = tl.exp(maximum + tl.log(denominator)) + tl.exp(safe_sink)
+            factor = tl.where(
+                (norm > 0.0) & (norm < float("inf")),
+                tl.exp(maximum) / norm,
+                key_factor / normalizer,
+            )
+            normalized = numerator * factor
+        else:
+            normalized = numerator * key_factor / normalizer
+        result = tl.where(active & (sink != float("inf")), normalized, 0.0)
     else:
         result = tl.where(active, numerator / denominator, 0.0)
 
