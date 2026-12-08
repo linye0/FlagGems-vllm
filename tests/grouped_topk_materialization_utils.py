@@ -6,6 +6,10 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import grouped_topk
+from flaggems_vllm.ops.grouped_topk import (
+    group_idx_and_topk_triton,
+    topk_with_k2_triton,
+)
 from flaggems_vllm.utils import tl_extra_shim
 from tests.accuracy_utils import gems_assert_equal
 
@@ -23,7 +27,7 @@ def _materialize_sigmoid(
     tl.store(Y + row * E + col, probability.to(Y.dtype.element_ty), col < E)
 
 
-def reference(scores, bias, is_padding=None):
+def _materialized_probabilities(scores):
     processed = torch.empty(scores.shape, dtype=scores.dtype, device=scores.device)
     _materialize_sigmoid[(scores.shape[0],)](
         scores,
@@ -34,8 +38,12 @@ def reference(scores, bias, is_padding=None):
         num_warps=4,
         enable_fp_fusion=False,
     )
+    return processed
+
+
+def reference(scores, bias, is_padding=None):
     values, indices = grouped_topk(
-        processed,
+        _materialized_probabilities(scores),
         1,
         1,
         16,
@@ -50,19 +58,81 @@ def reference(scores, bias, is_padding=None):
     return values, indices
 
 
-def candidate(scores, bias, is_padding=None):
+def reference_top8(scores, bias, is_padding=None):
+    # The legacy materialized route ranks groups before selecting experts.
+    # Invoke these stages explicitly because the public default dispatch
+    # uses a different single-group path for 256 experts.
+    processed = _materialized_probabilities(scores)
+    rows, experts = scores.shape
+    topk = 8
+    group_scores = torch.empty((rows, 1), dtype=torch.float32, device=scores.device)
+    values = torch.empty((rows, topk), dtype=torch.float32, device=scores.device)
+    indices = torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
+    has_padding = is_padding is not None
+    topk_with_k2_triton[(rows,)](
+        processed,
+        bias,
+        group_scores,
+        experts,
+        1,
+        processed.stride(0),
+        processed.stride(1),
+        group_scores.stride(0),
+        BLOCK_SIZE=experts,
+        INPUT_DTYPE=tl.float32,
+        padding_ptr=is_padding,
+        HAS_PADDING=has_padding,
+        MASKED_SIGMOID=False,
+    )
+    group_idx_and_topk_triton[(rows,)](
+        processed,
+        group_scores,
+        values,
+        indices,
+        bias,
+        rows,
+        1,
+        1,
+        topk,
+        experts,
+        experts,
+        2.827,
+        processed.stride(0),
+        processed.stride(1),
+        group_scores.stride(0),
+        values.stride(0),
+        N_GROUP=1,
+        TOPK_GROUP=1,
+        TOPK=topk,
+        BLOCK_GROUP=1,
+        BLOCK_EXPERT=experts,
+        INPUT_DTYPE=tl.float32,
+        renormalize=1,
+        padding_ptr=is_padding,
+        HAS_PADDING=has_padding,
+        MASKED_SIGMOID=False,
+        TOPK_BLOCK=topk,
+    )
+    return values, indices
+
+
+def candidate(scores, bias, is_padding=None, *, topk=16, scale=1.0):
     return grouped_topk(
         scores,
         1,
         1,
-        16,
+        topk,
         True,
-        1.0,
+        scale,
         bias,
         1,
         is_padding=is_padding,
         sigmoid_mode="fp32_then_input",
     )
+
+
+def candidate_top8(scores, bias, is_padding=None):
+    return candidate(scores, bias, is_padding, topk=8, scale=2.827)
 
 
 def assert_exact(actual, expected):

@@ -6,7 +6,12 @@ import pytest
 import torch
 
 from flaggems_vllm import runtime
-from tests.grouped_topk_materialization_utils import candidate, reference
+from tests.grouped_topk_materialization_utils import (
+    candidate,
+    candidate_top8,
+    reference,
+    reference_top8,
+)
 
 from . import base, consts
 
@@ -36,4 +41,20 @@ def test_materialized_grouped_topk():
         torch_op=reference,
         gems_op=candidate,
         dtypes=[torch.float32, torch.bfloat16],
+    ).run()
+
+
+class MaterializedTop8Benchmark(MaterializedTopKBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(m, 256) for m in (1, 17, 69, 1024, 2048, 4096)]
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.skipif(runtime.device.vendor_name != "metax", reason="MetaX-only mode")
+def test_materialized_grouped_top8():
+    MaterializedTop8Benchmark(
+        op_name="grouped_topk",
+        torch_op=reference_top8,
+        gems_op=candidate_top8,
+        dtypes=[torch.float32],
     ).run()

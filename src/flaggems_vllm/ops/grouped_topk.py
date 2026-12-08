@@ -1699,8 +1699,10 @@ def grouped_topk(
 
     The default sigmoid_mode uses the native scoring path. On MetaX,
     fp32_then_input rounds FP32 sigmoid probabilities to the input dtype
-    before bias and selection. Unsupported configurations of this mode
-    raise NotImplementedError.
+    before bias and selection. It supports renormalized single-group routing
+    with 896 experts, Top16 and scale 1.0 in FP32/BF16, or 256 experts, Top8
+    and scale 2.827 with FP32 scores and bias. Unsupported configurations of
+    this mode raise NotImplementedError.
     """
     logger.debug("GEMS GROUPED TOPK")
     if scores.ndim != 2:
