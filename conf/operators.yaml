@@ -867,6 +867,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: flash_mla_sparse_paged_prefill
+  description: Sparse BF16 MLA long prefill over logical TopK slots and a
+    shared 64-token paged KV cache on MetaX C550.
+  for:
+  - flash_mla_sparse_paged_prefill
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: flash_mla_with_kvcache
   description: Dense and sparse Multi-head Latent Attention decoding with a paged
     KV cache.
