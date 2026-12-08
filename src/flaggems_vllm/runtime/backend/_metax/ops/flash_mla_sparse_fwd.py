@@ -16,7 +16,8 @@ _TOPK = 2048
 _KEYS_PER_SPLIT = 32
 _KEYS_PER_TILE = 64
 _FEATURE_TILE = 128
-_TILED_ROWS = (32, 64)
+_MAX_SPLIT_ROWS = 7
+_MAX_HQ8_ROWS = 64
 
 
 @triton.jit
@@ -209,10 +210,8 @@ def flash_mla_sparse_fwd(
 ):
     """Run the C550 split-K paths for BF16 eight-head decode."""
     rows = q.shape[0] if q.ndim else 0
-    tiled = rows in _TILED_ROWS
     if not (
-        (0 < rows <= 7 or tiled)
-        and q.shape == (rows, _HEADS, _QK)
+        q.shape == (rows, _HEADS, _QK)
         and kv.ndim == 3
         and kv.shape[1:] == (1, _QK)
         and indices.shape == (rows, 1, _TOPK)
@@ -237,6 +236,16 @@ def flash_mla_sparse_fwd(
     ):
         return _generic(q, kv, indices, sm_scale, d_v, attn_sink, topk_length)
 
+    if not 0 < rows <= _MAX_HQ8_ROWS:
+        raise NotImplementedError("C550 BF16 H8 sparse MLA expects 1 to 64 query rows")
+
+    return _launch_hq8_decode(
+        q, kv, indices, sm_scale, attn_sink, topk_length, tiled=rows > _MAX_SPLIT_ROWS
+    )
+
+
+def _launch_hq8_decode(q, kv, indices, sm_scale, attn_sink, topk_length, *, tiled):
+    rows = q.shape[0]
     keys = _KEYS_PER_TILE if tiled else _KEYS_PER_SPLIT
     merge_width = _FEATURE_TILE if tiled else 64
     splits = _TOPK // keys
