@@ -67,7 +67,7 @@ def flash_mla_sparse_paged_prefill(
     block table maps each request's logical pages to physical pages.
     Int32 query_request_ids[rows] selects a request per query. Int32
     topk_indices[rows, 2048] contains ordered, causal logical token slots.
-    sm_scale is 1/16 and context_bound is in (4096, 66560].
+    sm_scale is the Python float 1/16 and context_bound is in (4096, 66560].
 
     Count the nonnegative indices in the block table's logical range
     and consume that prefix of the original list. Within the prefix,
@@ -82,8 +82,9 @@ def flash_mla_sparse_paged_prefill(
     Optional out holds the three returned tensors. Optional workspace
     holds int32 physical slots [capacity, 2048], int32 lengths [capacity]
     and a flat FP32 scratch buffer (at least 131584 elements per active
-    row in a wave). Capacity must cover all rows. Buffers must not
-    overlap each other or the inputs and can be reused on the same stream.
+    row in a wave). The slots and lengths must cover all rows. Each wave
+    uses at most 32 MiB of FP32 scratch. Buffers must not overlap each other
+    or the inputs and can be reused on the same stream.
     """
     if runtime.device.vendor_name != "metax" or not q.is_cuda:
         raise NotImplementedError("MetaX C550 is required")
@@ -115,6 +116,7 @@ def flash_mla_sparse_paged_prefill(
         and topk_indices.shape == (rows, _TOPK)
         and isinstance(context_bound, int)
         and 2 * _TOPK < context_bound <= _MAX_CONTEXT
+        and isinstance(sm_scale, float)
         and sm_scale == 0.0625
         and (attn_sink is None or attn_sink.shape == (_HEADS,))
     ):
@@ -166,11 +168,12 @@ def flash_mla_sparse_paged_prefill(
     partial_per_row = parts * _HEADS * _VALUE
     stats_per_row = parts * _HEADS * 2
     scratch_per_row = partial_per_row + stats_per_row
+    max_wave = min(rows, _MAX_SCRATCH_ELEMENTS // scratch_per_row)
     if workspace is None:
         slots = torch.empty((rows, _TOPK), dtype=torch.int32, device=q.device)
         lengths = torch.empty((rows,), dtype=torch.int32, device=q.device)
         scratch = torch.empty(
-            min(rows, _MAX_SCRATCH_ELEMENTS // scratch_per_row) * scratch_per_row,
+            max_wave * scratch_per_row,
             dtype=torch.float32,
             device=q.device,
         )
@@ -190,7 +193,7 @@ def flash_mla_sparse_paged_prefill(
         ):
             raise ValueError("Invalid paged sparse MLA prefill workspace")
 
-    wave = min(rows, scratch.numel() // scratch_per_row)
+    wave = min(max_wave, scratch.numel() // scratch_per_row)
     partial_end = wave * partial_per_row
     partial = scratch[:partial_end]
     tile_stats = scratch[partial_end : wave * scratch_per_row]

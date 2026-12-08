@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
+from importlib import import_module
+
 import pytest
 import torch
 
@@ -153,6 +155,17 @@ def test_flash_mla_sparse_paged_prefill_empty_and_invalid():
         op(q, cache, table, requests, indices, 0.0625, context_bound=4096)
     with pytest.raises(ValueError, match="context"):
         op(q, cache, table, requests, indices, 0.0625, context_bound=66561)
+
+    with pytest.raises(ValueError, match="scale"):
+        op(
+            q,
+            cache,
+            table,
+            requests,
+            indices,
+            torch.tensor(0.0625, device=q.device),
+            context_bound=4608,
+        )
     with pytest.raises(ValueError, match="dtypes"):
         op(q, cache, table, requests.long(), indices, 0.0625, context_bound=4608)
     with pytest.raises(ValueError, match="workspace"):
@@ -167,3 +180,37 @@ def test_flash_mla_sparse_paged_prefill_empty_and_invalid():
             context_bound=4608,
             workspace=invalid,
         )
+
+
+@pytest.mark.flash_mla_sparse_paged_prefill
+def test_flash_mla_sparse_paged_prefill_caps_external_wave(monkeypatch):
+    args = _inputs(4608)
+    q, _, _, requests, indices = args
+    prefill = import_module("flaggems_vllm.ops.flash_mla_sparse_paged_prefill")
+    tiled = import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd"
+    )
+    partial = tiled._tiled_partial
+    launched_rows = []
+
+    class RecordingPartial:
+        def __getitem__(self, grid):
+            launched_rows.append(grid[1])
+            return partial[grid]
+
+    # Lower the cap to two rows to reproduce an oversized workspace on a small input.
+    scratch_per_row = 131584
+    monkeypatch.setattr(prefill, "_MAX_SCRATCH_ELEMENTS", 2 * scratch_per_row)
+    monkeypatch.setattr(tiled, "_tiled_partial", RecordingPartial())
+    workspace = (
+        torch.empty_like(indices),
+        torch.empty_like(requests),
+        torch.empty((4 * scratch_per_row,), dtype=torch.float32, device=q.device),
+    )
+    flaggems_vllm.flash_mla_sparse_paged_prefill(
+        *args,
+        0.0625,
+        context_bound=4608,
+        workspace=workspace,
+    )
+    assert launched_rows == [2, 2, 2, 1]
