@@ -289,13 +289,33 @@ def test_flash_mla_sparse_fwd():
 )
 @pytest.mark.parametrize(
     "rows,key_length",
-    [(1, 2048), (7, 2048), (32, 1024), (32, 2048), (64, 1024), (64, 2048)],
+    [
+        (1, 2048),
+        (7, 64),
+        (7, 2048),
+        (8, 64),
+        (8, 2048),
+        (16, 64),
+        (16, 2048),
+        (19, 64),
+        (19, 2048),
+        (32, 1024),
+        (32, 2048),
+        (37, 64),
+        (37, 2048),
+        (64, 1024),
+        (64, 2048),
+    ],
 )
 def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(rows, key_length):
     if "c550" not in torch.cuda.get_device_name().lower():
         pytest.skip("MetaX C550 required")
     native = pytest.importorskip("flash_mla.flash_mla_interface")
     import triton
+
+    from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd import (
+        _launch_hq8_decode,
+    )
 
     device = flaggems_vllm.device
     generator = torch.Generator(device).manual_seed(542)
@@ -330,9 +350,17 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(rows, key_length):
             q, kv, indices, 0.0625, attn_sink=sink, topk_length=length
         )
 
+    def untaken_hq8():
+        return _launch_hq8_decode(q, kv, indices, 0.0625, sink, length, tiled=rows <= 7)
+
     ref_ms = triton.testing.do_bench_cudagraph(native_hq8)
     flaggems_ms = triton.testing.do_bench_cudagraph(flaggems_hq8)
+    untaken_ms = triton.testing.do_bench_cudagraph(untaken_hq8)
+    split_ms, tiled_ms = (
+        (flaggems_ms, untaken_ms) if rows <= 7 else (untaken_ms, flaggems_ms)
+    )
     print(
-        f"MetaX HQ8 B{rows} K{key_length}: native={ref_ms:.4f} ms FlagGems={flaggems_ms:.4f} ms "
-        f"speedup={ref_ms / flaggems_ms:.2f}"
+        f"MetaX HQ8 B{rows} K{key_length}: native={ref_ms:.4f} ms "
+        f"split32={split_ms:.4f} ms tile64={tiled_ms:.4f} ms "
+        f"routed_speedup={ref_ms / flaggems_ms:.2f}"
     )
