@@ -14,6 +14,9 @@ _QK = 576
 _VALUE = 512
 _TOPK = 2048
 _KEYS_PER_SPLIT = 32
+_KEYS_PER_TILE = 64
+_FEATURE_TILE = 128
+_TILED_ROWS = (32, 64)
 
 
 @triton.jit
@@ -71,6 +74,75 @@ def _split_partial(
 
 
 @triton.jit
+def _tiled_partial(
+    q,
+    kv,
+    indices,
+    topk_length,
+    partial,
+    stats,
+    kv_rows,
+    SCALE: tl.constexpr,
+    HEADS: tl.constexpr,
+    QK: tl.constexpr,
+    VALUE: tl.constexpr,
+    TOPK: tl.constexpr,
+    KEYS: tl.constexpr,
+    HAVE_LENGTH: tl.constexpr,
+    FEATURE: tl.constexpr,
+):
+    row = tl.program_id(1)
+    split = tl.program_id(0)
+    heads = tl.arange(0, 16)
+    token = split * KEYS + tl.arange(0, KEYS)
+    length = tl.load(topk_length + row) if HAVE_LENGTH else TOPK
+    slot = tl.load(indices + row * TOPK + token, token < length, other=-1)
+    valid = (slot >= 0) & (slot < kv_rows)
+    base = (row * (TOPK // KEYS) + split) * HEADS + heads
+
+    if tl.sum(valid.to(tl.int32), 0) > 0:
+        safe_slot = tl.where(valid, slot, 0).to(tl.int64)
+        features = tl.arange(0, FEATURE)
+        query = q + (row * HEADS + heads) * QK
+        keys = kv + safe_slot * QK
+        score = tl.zeros((16, KEYS), dtype=tl.float32)
+
+        # Reuse shared memory across feature tiles to stay within the C550 limit.
+        for chunk in range(tl.cdiv(QK, FEATURE)):
+            col = chunk * FEATURE + features
+            query_tile = tl.load(
+                query[:, None] + col[None, :],
+                (heads[:, None] < HEADS) & (col[None, :] < QK),
+                other=0,
+            )
+            key_tile = tl.load(
+                keys[None, :] + col[:, None],
+                valid[None, :] & (col[:, None] < QK),
+                other=0,
+            )
+            score = tl.dot(query_tile, key_tile, score)
+
+        score = tl.where(valid[None, :], score * SCALE, -float("inf"))
+        maximum = tl.max(score, 1)
+        anchor = tl.where(maximum == -float("inf"), 0.0, maximum)
+        exp = tl.exp(score - anchor[:, None])
+        denominator = tl.sum(exp, 1)
+        tl.store(stats + 2 * base, maximum, heads < HEADS)
+        tl.store(stats + 2 * base + 1, denominator, heads < HEADS)
+
+        weights = exp.to(tl.bfloat16)
+        for chunk in range(VALUE // FEATURE):
+            col = chunk * FEATURE + features
+            values = tl.load(keys[:, None] + col[None, :], valid[:, None], other=0)
+            output = partial + base[:, None] * VALUE + col[None, :]
+            tl.store(output, tl.dot(weights, values), heads[:, None] < HEADS)
+    else:
+        # The merge skips the uninitialized partial values for this split.
+        tl.store(stats + 2 * base, -float("inf"), heads < HEADS)
+        tl.store(stats + 2 * base + 1, 0.0, heads < HEADS)
+
+
+@triton.jit
 def _split_merge(
     partial,
     stats,
@@ -82,10 +154,12 @@ def _split_merge(
     VALUE: tl.constexpr,
     PARTS: tl.constexpr,
     HAVE_SINK: tl.constexpr,
+    WIDTH: tl.constexpr,
+    SKIP_EMPTY: tl.constexpr,
 ):
     row = tl.program_id(2)
     head = tl.program_id(1)
-    cols = tl.program_id(0) * 64 + tl.arange(0, 64)
+    cols = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
     split = tl.arange(0, PARTS)
     base = (row * (PARTS) + split) * HEADS + head
     maxima = tl.load(stats + 2 * base)
@@ -95,7 +169,11 @@ def _split_merge(
     anchor = tl.where(active, maximum, 0.0)
     coeff = tl.exp(maxima - anchor)
     denominator = tl.sum(coeff * denominators, 0)
-    values = tl.load(partial + base[:, None] * VALUE + cols[None, :])
+    pointers = partial + base[:, None] * VALUE + cols[None, :]
+    if SKIP_EMPTY:
+        values = tl.load(pointers, denominators[:, None] != 0, other=0)
+    else:
+        values = tl.load(pointers)
     numerator = tl.sum(values * coeff[:, None], 0)
 
     if HAVE_SINK:
@@ -129,11 +207,11 @@ def _is_c550(device):
 def flash_mla_sparse_fwd(
     q, kv, indices, sm_scale, d_v=512, attn_sink=None, topk_length=None
 ):
-    """Run the C550 split-K path for BF16 eight-head decode."""
-    # Keep the split path in the small-batch range validated on C550.
+    """Run the C550 split-K paths for BF16 eight-head decode."""
     rows = q.shape[0] if q.ndim else 0
+    tiled = rows in _TILED_ROWS
     if not (
-        0 < rows <= 7
+        (0 < rows <= 7 or tiled)
         and q.shape == (rows, _HEADS, _QK)
         and kv.ndim == 3
         and kv.shape[1:] == (1, _QK)
@@ -159,7 +237,9 @@ def flash_mla_sparse_fwd(
     ):
         return _generic(q, kv, indices, sm_scale, d_v, attn_sink, topk_length)
 
-    splits = _TOPK // _KEYS_PER_SPLIT
+    keys = _KEYS_PER_TILE if tiled else _KEYS_PER_SPLIT
+    merge_width = _FEATURE_TILE if tiled else 64
+    splits = _TOPK // keys
     partial = torch.empty(
         (rows, splits, _HEADS, _VALUE), device=q.device, dtype=torch.float32
     )
@@ -167,26 +247,30 @@ def flash_mla_sparse_fwd(
     out = torch.empty((rows, _HEADS, _VALUE), device=q.device, dtype=q.dtype)
     max_logits = torch.empty((rows, _HEADS), device=q.device, dtype=torch.float32)
     lse = torch.empty_like(max_logits)
+    partial_args = (
+        q,
+        kv,
+        indices,
+        topk_length,
+        partial,
+        stats,
+        kv.shape[0],
+        sm_scale,
+        _HEADS,
+        _QK,
+        _VALUE,
+        _TOPK,
+        keys,
+        topk_length is not None,
+    )
     with torch.cuda.device(q.device):
-        _split_partial[(splits, rows)](
-            q,
-            kv,
-            indices,
-            topk_length,
-            partial,
-            stats,
-            kv.shape[0],
-            sm_scale,
-            _HEADS,
-            _QK,
-            _VALUE,
-            _TOPK,
-            _KEYS_PER_SPLIT,
-            topk_length is not None,
-            num_warps=2,
-            num_stages=1,
-        )
-        _split_merge[(_VALUE // 64, _HEADS, rows)](
+        if tiled:
+            _tiled_partial[(splits, rows)](
+                *partial_args, _FEATURE_TILE, num_warps=4, num_stages=1
+            )
+        else:
+            _split_partial[(splits, rows)](*partial_args, num_warps=2, num_stages=1)
+        _split_merge[(_VALUE // merge_width, _HEADS, rows)](
             partial,
             stats,
             attn_sink,
@@ -197,6 +281,8 @@ def flash_mla_sparse_fwd(
             _VALUE,
             splits,
             attn_sink is not None,
+            merge_width,
+            tiled,
             num_warps=4,
             num_stages=1,
         )
