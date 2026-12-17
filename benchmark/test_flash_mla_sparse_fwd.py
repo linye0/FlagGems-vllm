@@ -270,6 +270,103 @@ class FlashmlaSparseBenchmark(base.Benchmark):
         yield (q, kv, indices, 0.5, param.d_v, attn_sink, topk_length)
 
 
+class MetaxHq8DecodeBenchmark(base.Benchmark):
+    def __init__(self, native_sparse_fwd, reference):
+        self.reference = reference
+        baseline = self._native_hq8 if reference == "native" else self._alternate_hq8
+        super().__init__("flash_mla_sparse_fwd", baseline, [torch.bfloat16])
+        self.native_sparse_fwd = native_sparse_fwd
+        self.set_gems(flaggems_vllm.flash_mla_sparse_fwd)
+
+    def set_shapes(self, shape_file_path=None):
+        self.shape_desc = "SQ, valid keys"
+        self.shapes = [
+            (1, 2048),
+            (7, 64),
+            (7, 2048),
+            (8, 64),
+            (8, 2048),
+            (16, 64),
+            (16, 2048),
+            (19, 64),
+            (19, 2048),
+            (32, 1024),
+            (32, 2048),
+            (37, 64),
+            (37, 2048),
+            (64, 1024),
+            (64, 2048),
+        ]
+
+    def record_shapes(self, *args, **kwargs):
+        # The index buffer has the same capacity for different effective lengths.
+        return super().record_shapes(
+            *args, **kwargs, valid_keys=self._valid_keys, reference=self.reference
+        )
+
+    def get_input_iter(self, dtype):
+        for rows, key_length in self.shapes:
+            self._valid_keys = key_length
+            generator = torch.Generator(self.device).manual_seed(542)
+            q = torch.randn(
+                (rows, 8, 576), dtype=dtype, device=self.device, generator=generator
+            )
+            kv = torch.randn(
+                (131072, 1, 576), dtype=dtype, device=self.device, generator=generator
+            )
+            indices = torch.randint(
+                kv.shape[0],
+                (rows, 1, 2048),
+                device=self.device,
+                dtype=torch.int32,
+                generator=generator,
+            )
+            length = torch.full(
+                (rows,), key_length, device=self.device, dtype=torch.int32
+            )
+            sink = torch.randn(
+                (8,), dtype=torch.float32, device=self.device, generator=generator
+            )
+            self._padded_q = torch.zeros(
+                (rows, 64, 576), dtype=dtype, device=self.device
+            )
+            self._padded_sink = torch.full(
+                (64,), -torch.inf, dtype=sink.dtype, device=self.device
+            )
+            yield q, kv, indices, 0.0625, {"attn_sink": sink, "topk_length": length}
+
+    @staticmethod
+    def _alternate_hq8(q, kv, indices, sm_scale, *, attn_sink, topk_length):
+        from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd import (
+            _MAX_SPLIT_ROWS,
+            _launch_hq8_decode,
+        )
+
+        # Compare with the path the dispatcher did not select for this batch.
+        return _launch_hq8_decode(
+            q,
+            kv,
+            indices,
+            sm_scale,
+            attn_sink,
+            topk_length,
+            tiled=q.shape[0] <= _MAX_SPLIT_ROWS,
+        )
+
+    def _native_hq8(self, q, kv, indices, sm_scale, *, attn_sink, topk_length):
+        self._padded_q[:, :8].copy_(q)
+        self._padded_sink[:8].copy_(attn_sink)
+        out, maximum, lse = self.native_sparse_fwd(
+            self._padded_q,
+            kv,
+            indices,
+            sm_scale,
+            attn_sink=self._padded_sink,
+            topk_length=topk_length,
+        )
+        return out[:, :8].contiguous(), maximum[:, :8], lse[:, :8]
+
+
 @pytest.mark.flash_mla_sparse_fwd
 @pytest.mark.skipif(
     not HAS_VLLM_FLASHMLA_SPARSE,
@@ -287,80 +384,10 @@ def test_flash_mla_sparse_fwd():
     flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
     reason="MetaX C550 required",
 )
-@pytest.mark.parametrize(
-    "rows,key_length",
-    [
-        (1, 2048),
-        (7, 64),
-        (7, 2048),
-        (8, 64),
-        (8, 2048),
-        (16, 64),
-        (16, 2048),
-        (19, 64),
-        (19, 2048),
-        (32, 1024),
-        (32, 2048),
-        (37, 64),
-        (37, 2048),
-        (64, 1024),
-        (64, 2048),
-    ],
-)
-def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(rows, key_length):
+@pytest.mark.parametrize("reference", ["native", "alternate"])
+def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(reference):
     if "c550" not in torch.cuda.get_device_name().lower():
         pytest.skip("MetaX C550 required")
     native = pytest.importorskip("flash_mla.flash_mla_interface")
-    import triton
-
-    from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd import (
-        _launch_hq8_decode,
-    )
-
-    device = flaggems_vllm.device
-    generator = torch.Generator(device).manual_seed(542)
-    q = torch.randn(
-        (rows, 8, 576), dtype=torch.bfloat16, device=device, generator=generator
-    )
-    kv = torch.randn(
-        (131072, 1, 576), dtype=q.dtype, device=device, generator=generator
-    )
-    indices = torch.randint(
-        kv.shape[0],
-        (rows, 1, 2048),
-        device=device,
-        dtype=torch.int32,
-        generator=generator,
-    )
-    length = torch.full((rows,), key_length, device=device, dtype=torch.int32)
-    sink = torch.randn((8,), device=device, generator=generator)
-    padded_q = torch.zeros((rows, 64, 576), device=device, dtype=q.dtype)
-    padded_sink = torch.full((64,), -torch.inf, device=device)
-
-    def native_hq8():
-        padded_q[:, :8].copy_(q)
-        padded_sink[:8].copy_(sink)
-        out, maximum, lse = native.flash_mla_sparse_fwd(
-            padded_q, kv, indices, 0.0625, attn_sink=padded_sink, topk_length=length
-        )
-        return out[:, :8].contiguous(), maximum[:, :8], lse[:, :8]
-
-    def flaggems_hq8():
-        return flaggems_vllm.flash_mla_sparse_fwd(
-            q, kv, indices, 0.0625, attn_sink=sink, topk_length=length
-        )
-
-    def untaken_hq8():
-        return _launch_hq8_decode(q, kv, indices, 0.0625, sink, length, tiled=rows <= 7)
-
-    ref_ms = triton.testing.do_bench_cudagraph(native_hq8)
-    flaggems_ms = triton.testing.do_bench_cudagraph(flaggems_hq8)
-    untaken_ms = triton.testing.do_bench_cudagraph(untaken_hq8)
-    split_ms, tiled_ms = (
-        (flaggems_ms, untaken_ms) if rows <= 7 else (untaken_ms, flaggems_ms)
-    )
-    print(
-        f"MetaX HQ8 B{rows} K{key_length}: native={ref_ms:.4f} ms "
-        f"split32={split_ms:.4f} ms tile64={tiled_ms:.4f} ms "
-        f"routed_speedup={ref_ms / flaggems_ms:.2f}"
-    )
+    bench = MetaxHq8DecodeBenchmark(native.flash_mla_sparse_fwd, reference)
+    bench.run()
