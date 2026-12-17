@@ -271,8 +271,10 @@ class FlashmlaSparseBenchmark(base.Benchmark):
 
 
 class MetaxHq8DecodeBenchmark(base.Benchmark):
-    def __init__(self, native_sparse_fwd):
-        super().__init__("flash_mla_sparse_fwd", self._native_hq8, [torch.bfloat16])
+    def __init__(self, native_sparse_fwd, reference):
+        self.reference = reference
+        baseline = self._native_hq8 if reference == "native" else self._alternate_hq8
+        super().__init__("flash_mla_sparse_fwd", baseline, [torch.bfloat16])
         self.native_sparse_fwd = native_sparse_fwd
         self.set_gems(flaggems_vllm.flash_mla_sparse_fwd)
 
@@ -280,16 +282,27 @@ class MetaxHq8DecodeBenchmark(base.Benchmark):
         self.shape_desc = "SQ, valid keys"
         self.shapes = [
             (1, 2048),
+            (7, 64),
             (7, 2048),
+            (8, 64),
+            (8, 2048),
+            (16, 64),
+            (16, 2048),
+            (19, 64),
+            (19, 2048),
             (32, 1024),
             (32, 2048),
+            (37, 64),
+            (37, 2048),
             (64, 1024),
             (64, 2048),
         ]
 
     def record_shapes(self, *args, **kwargs):
         # The index buffer has the same capacity for different effective lengths.
-        return super().record_shapes(*args, **kwargs, valid_keys=self._valid_keys)
+        return super().record_shapes(
+            *args, **kwargs, valid_keys=self._valid_keys, reference=self.reference
+        )
 
     def get_input_iter(self, dtype):
         for rows, key_length in self.shapes:
@@ -322,6 +335,24 @@ class MetaxHq8DecodeBenchmark(base.Benchmark):
             )
             yield q, kv, indices, 0.0625, {"attn_sink": sink, "topk_length": length}
 
+    @staticmethod
+    def _alternate_hq8(q, kv, indices, sm_scale, *, attn_sink, topk_length):
+        from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd import (
+            _MAX_SPLIT_ROWS,
+            _launch_hq8_decode,
+        )
+
+        # Compare with the path the dispatcher did not select for this batch.
+        return _launch_hq8_decode(
+            q,
+            kv,
+            indices,
+            sm_scale,
+            attn_sink,
+            topk_length,
+            tiled=q.shape[0] <= _MAX_SPLIT_ROWS,
+        )
+
     def _native_hq8(self, q, kv, indices, sm_scale, *, attn_sink, topk_length):
         self._padded_q[:, :8].copy_(q)
         self._padded_sink[:8].copy_(attn_sink)
@@ -353,9 +384,10 @@ def test_flash_mla_sparse_fwd():
     flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
     reason="MetaX C550 required",
 )
-def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark():
+@pytest.mark.parametrize("reference", ["native", "alternate"])
+def test_flash_mla_sparse_fwd_metax_hq8_decode_benchmark(reference):
     if "c550" not in torch.cuda.get_device_name().lower():
         pytest.skip("MetaX C550 required")
     native = pytest.importorskip("flash_mla.flash_mla_interface")
-    bench = MetaxHq8DecodeBenchmark(native.flash_mla_sparse_fwd)
+    bench = MetaxHq8DecodeBenchmark(native.flash_mla_sparse_fwd, reference)
     bench.run()
