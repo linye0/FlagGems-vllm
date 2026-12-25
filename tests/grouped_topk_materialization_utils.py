@@ -1,15 +1,13 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Independent materialization + native FGV selection reference (tests only)."""
+from inspect import getmodule
+
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import grouped_topk
-from flaggems_vllm.ops.grouped_topk import (
-    group_idx_and_topk_triton,
-    topk_with_k2_triton,
-)
 from flaggems_vllm.utils import tl_extra_shim
 from tests.accuracy_utils import gems_assert_equal
 
@@ -69,7 +67,9 @@ def reference_top8(scores, bias, is_padding=None):
     values = torch.empty((rows, topk), dtype=torch.float32, device=scores.device)
     indices = torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
     has_padding = is_padding is not None
-    topk_with_k2_triton[(rows,)](
+    # Use the reference stages belonging to the selected provider.
+    provider = getmodule(grouped_topk)
+    provider.topk_with_k2_triton[(rows,)](
         processed,
         bias,
         group_scores,
@@ -84,7 +84,7 @@ def reference_top8(scores, bias, is_padding=None):
         HAS_PADDING=has_padding,
         MASKED_SIGMOID=False,
     )
-    group_idx_and_topk_triton[(rows,)](
+    provider.group_idx_and_topk_triton[(rows,)](
         processed,
         group_scores,
         values,
