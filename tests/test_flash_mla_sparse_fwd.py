@@ -16,7 +16,6 @@ import dataclasses
 import inspect
 import math
 import random
-from importlib import import_module
 from typing import List, Optional, Tuple
 
 import pytest
@@ -371,9 +370,10 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode(rows, with_sink, with_length):
     device = flaggems_vllm.device
     if "c550" not in torch.cuda.get_device_name(device).lower():
         pytest.skip("MetaX C550 required")
-    from flaggems_vllm.runtime.backend._metax.ops import flash_mla_sparse_fwd
-
-    assert flaggems_vllm.flash_mla_sparse_fwd is flash_mla_sparse_fwd
+    # The wrapper inherits the generic function's __module__ via @wraps.
+    backend = inspect.getmodule(flaggems_vllm.flash_mla_sparse_fwd.__code__)
+    assert flaggems_vllm.flash_mla_sparse_fwd is backend.flash_mla_sparse_fwd
+    assert hasattr(backend, "_tiled_partial")
     generator = torch.Generator(device).manual_seed(542)
     q = torch.randn(
         (rows, 8, 576), device=device, dtype=torch.bfloat16, generator=generator
@@ -447,9 +447,7 @@ def test_flash_mla_sparse_fwd_metax_hq8_b16_uses_generic(monkeypatch):
     if "c550" not in torch.cuda.get_device_name(device).lower():
         pytest.skip("MetaX C550 required")
 
-    backend = import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd"
-    )
+    backend = inspect.getmodule(flaggems_vllm.flash_mla_sparse_fwd.__code__)
     q = torch.empty((16, 8, 576), device=device, dtype=torch.bfloat16)
     kv = torch.empty((1, 1, 576), device=device, dtype=q.dtype)
     indices = torch.empty((16, 1, 2048), device=device, dtype=torch.int32)
