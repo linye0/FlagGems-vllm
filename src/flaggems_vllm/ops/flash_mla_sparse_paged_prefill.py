@@ -1,50 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
+import logging
+
 import torch
-import triton
-import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.utils.sparse_mla_slots import _translate_topk_slots
+
+logger = logging.getLogger(__name__)
 
 _PAGE = 64
 _MAX_CONTEXT = 66560
 _MAX_SCRATCH_ELEMENTS = 8 * 1024**2
-
-
-@triton.jit
-def _translate_topk_slots(
-    indices,
-    table,
-    requests,
-    slots,
-    lengths,
-    num_reqs,
-    table_width,
-    num_pages,
-    context_bound,
-    TOPK: tl.constexpr,
-    PAGE: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    request = tl.load(requests + row)
-    ordinal = tl.arange(0, TOPK)
-    token = tl.load(indices + row * TOPK + ordinal)
-    logical_page = tl.maximum(token, 0) // PAGE
-    logical = (token >= 0) & (logical_page < table_width)
-    # Preserve the converter's valid-count prefix, including holes and duplicates.
-    length = tl.sum(logical.to(tl.int32), 0)
-    valid_request = (request >= 0) & (request < num_reqs)
-    keep = logical & (ordinal < length) & (token < context_bound) & valid_request
-    page = tl.load(
-        table + request.to(tl.int64) * table_width + logical_page,
-        mask=keep,
-        other=-1,
-    )
-    keep &= (page >= 0) & (page < num_pages)
-    slot = page * PAGE + token % PAGE
-    tl.store(slots + row * TOPK + ordinal, tl.where(keep, slot, -1))
-    tl.store(lengths + row, tl.where(valid_request, length, 0))
 
 
 def flash_mla_sparse_paged_prefill(
@@ -86,6 +54,7 @@ def flash_mla_sparse_paged_prefill(
     uses at most 32 MiB of FP32 scratch. Buffers must not overlap each other
     or the inputs and can be reused on the same stream.
     """
+    logger.debug("GEMS FLASH_MLA_SPARSE_PAGED_PREFILL")
     if runtime.device.vendor_name != "metax" or not q.is_cuda:
         raise NotImplementedError("MetaX C550 is required")
 

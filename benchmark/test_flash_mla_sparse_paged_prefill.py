@@ -5,7 +5,7 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.flash_mla_sparse_paged_prefill import _translate_topk_slots
+from flaggems_vllm.utils.sparse_mla_slots import _translate_topk_slots
 
 from . import base
 

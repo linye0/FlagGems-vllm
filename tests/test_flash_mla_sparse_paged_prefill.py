@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
-from importlib import import_module
+from inspect import getmodule
 
 import pytest
 import torch
@@ -186,10 +186,9 @@ def test_flash_mla_sparse_paged_prefill_empty_and_invalid():
 def test_flash_mla_sparse_paged_prefill_caps_external_wave(monkeypatch):
     args = _inputs(4608)
     q, _, _, requests, indices = args
-    prefill = import_module("flaggems_vllm.ops.flash_mla_sparse_paged_prefill")
-    tiled = import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd"
-    )
+    prefill = getmodule(flaggems_vllm.flash_mla_sparse_paged_prefill)
+    # The wrapper inherits the generic function's __module__ via @wraps.
+    tiled = getmodule(flaggems_vllm.flash_mla_sparse_fwd.__code__)
     partial = tiled._tiled_partial
     launched_rows = []
 
