@@ -6,7 +6,13 @@ import torch
 
 from flaggems_vllm import grouped_topk, runtime
 
-from .grouped_topk_materialization_utils import assert_exact, candidate, reference
+from .grouped_topk_materialization_utils import (
+    assert_exact,
+    candidate,
+    candidate_top8,
+    reference,
+    reference_top8,
+)
 
 pytestmark = pytest.mark.skipif(
     runtime.device.vendor_name != "metax",
@@ -120,3 +126,86 @@ def test_materialized_padding_validation():
     ):
         with pytest.raises(ValueError, match="contiguous bool"):
             candidate(scores, bias, mask)
+
+
+def _assert_top8_matches(scores, bias, actual, padding=None):
+    values, indices = actual
+    ref_values, ref_indices = reference_top8(scores, bias, padding)
+    torch.testing.assert_close(indices, ref_indices, rtol=0, atol=0)
+    torch.testing.assert_close(values, ref_values, rtol=1e-6, atol=1e-7, equal_nan=True)
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.parametrize("rows", [1, 17, 69, 1024, 2048, 4096])
+def test_materialized_top8_random(rows):
+    torch.manual_seed(3771 + rows)
+    scores = torch.randn(rows, 256, device="cuda", dtype=torch.float32)
+    bias = torch.randn(256, device="cuda", dtype=torch.float32) * 0.03
+    values, indices = candidate_top8(scores, bias)
+    _assert_top8_matches(scores, bias, (values, indices))
+    torch.testing.assert_close(
+        values.sum(dim=-1),
+        torch.full((rows,), 2.827, dtype=torch.float32, device=scores.device),
+        rtol=1e-6,
+        atol=1e-7,
+    )
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.parametrize("pattern", ["ties", "nan", "infinity", "few_finite", "zero"])
+def test_materialized_top8_edge_rows(pattern):
+    scores = torch.zeros(7, 288, device="cuda", dtype=torch.float32)[:, :256]
+    bias = torch.zeros(256, device=scores.device, dtype=torch.float32)
+    if pattern == "nan":
+        scores[0, :].fill_(float("nan"))
+        scores[1, 0] = float("nan")
+    elif pattern == "infinity":
+        bias[0] = float("inf")
+    elif pattern == "few_finite":
+        bias.fill_(-float("inf"))
+        bias[20:25] = 0
+    elif pattern == "zero":
+        scores.fill_(-float("inf"))
+    values, indices = candidate_top8(scores, bias)
+    _assert_top8_matches(scores, bias, (values, indices))
+    if pattern in ("ties", "infinity", "zero"):
+        ascending = torch.arange(8, device=scores.device, dtype=torch.int32)
+        torch.testing.assert_close(indices, ascending.expand_as(indices))
+
+
+@pytest.mark.grouped_topk
+def test_materialized_top8_graph_and_padding():
+    scores = torch.randn(17, 288, device="cuda", dtype=torch.float32)[:, :256]
+    bias = torch.randn(256, device=scores.device, dtype=torch.float32)
+    padding = torch.zeros(17, device=scores.device, dtype=torch.bool)
+    rows = torch.arange(17, device=scores.device)
+    candidate_top8(scores, bias, padding)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = candidate_top8(scores, bias, padding)
+    for step in range(3):
+        padding.copy_(rows % 3 == step)
+        scores.normal_().masked_fill_(padding[:, None], float("nan"))
+        bias.normal_(0, 0.03)
+        graph.replay()
+        _assert_top8_matches(scores, bias, output, padding)
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.parametrize(
+    "score_dtype,bias_dtype,topk,scale",
+    [
+        (torch.bfloat16, torch.float32, 8, 2.827),
+        (torch.float32, torch.bfloat16, 8, 2.827),
+        (torch.float32, torch.float32, 8, 1.0),
+        (torch.float32, torch.float32, 16, 2.827),
+    ],
+)
+def test_materialized_top8_rejects_unqualified_profile(
+    score_dtype, bias_dtype, topk, scale
+):
+    scores = torch.zeros(2, 256, device="cuda", dtype=score_dtype)
+    bias = torch.zeros(256, device="cuda", dtype=bias_dtype)
+    with pytest.raises(NotImplementedError, match="E256/Top8/scale 2.827"):
+        candidate(scores, bias, topk=topk, scale=scale)
