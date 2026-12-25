@@ -277,11 +277,23 @@ class MetaxHq8DecodeBenchmark(base.Benchmark):
         self.set_gems(flaggems_vllm.flash_mla_sparse_fwd)
 
     def set_shapes(self, shape_file_path=None):
-        self.shape_desc = "SQ, TOPK"
-        self.shapes = [(1, 2048), (7, 2048)]
+        self.shape_desc = "SQ, valid keys"
+        self.shapes = [
+            (1, 2048),
+            (7, 2048),
+            (32, 1024),
+            (32, 2048),
+            (64, 1024),
+            (64, 2048),
+        ]
+
+    def record_shapes(self, *args, **kwargs):
+        # The index buffer has the same capacity for different effective lengths.
+        return super().record_shapes(*args, **kwargs, valid_keys=self._valid_keys)
 
     def get_input_iter(self, dtype):
-        for rows, topk in self.shapes:
+        for rows, key_length in self.shapes:
+            self._valid_keys = key_length
             generator = torch.Generator(self.device).manual_seed(542)
             q = torch.randn(
                 (rows, 8, 576), dtype=dtype, device=self.device, generator=generator
@@ -291,12 +303,14 @@ class MetaxHq8DecodeBenchmark(base.Benchmark):
             )
             indices = torch.randint(
                 kv.shape[0],
-                (rows, 1, topk),
+                (rows, 1, 2048),
                 device=self.device,
                 dtype=torch.int32,
                 generator=generator,
             )
-            length = torch.full((rows,), topk, device=self.device, dtype=torch.int32)
+            length = torch.full(
+                (rows,), key_length, device=self.device, dtype=torch.int32
+            )
             sink = torch.randn(
                 (8,), dtype=torch.float32, device=self.device, generator=generator
             )

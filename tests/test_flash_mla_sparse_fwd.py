@@ -364,15 +364,16 @@ class FlashmlaSparseTestKit:
 )
 @pytest.mark.parametrize(
     "rows,with_sink,with_length",
-    [(1, False, False), (7, True, True)],
+    [(1, False, False), (7, True, True), (32, True, True), (64, False, False)],
 )
 def test_flash_mla_sparse_fwd_metax_hq8_decode(rows, with_sink, with_length):
     device = flaggems_vllm.device
     if "c550" not in torch.cuda.get_device_name(device).lower():
         pytest.skip("MetaX C550 required")
-    from flaggems_vllm.runtime.backend._metax.ops import flash_mla_sparse_fwd
-
-    assert flaggems_vllm.flash_mla_sparse_fwd is flash_mla_sparse_fwd
+    # The wrapper inherits the generic function's __module__ via @wraps.
+    backend = inspect.getmodule(flaggems_vllm.flash_mla_sparse_fwd.__code__)
+    assert flaggems_vllm.flash_mla_sparse_fwd is backend.flash_mla_sparse_fwd
+    assert hasattr(backend, "_tiled_partial")
     generator = torch.Generator(device).manual_seed(542)
     q = torch.randn(
         (rows, 8, 576), device=device, dtype=torch.bfloat16, generator=generator
@@ -387,6 +388,7 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode(rows, with_sink, with_length):
     )
     indices[..., 31:64] = -1
     indices[..., 64] = kv.shape[0]
+    indices[..., 65:128] = -1
     sink = None
     if with_sink:
         sink = torch.tensor(
@@ -396,6 +398,7 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode(rows, with_sink, with_length):
     if with_length:
         length = torch.full((rows,), 1541, device=device, dtype=torch.int32)
         length[1] = 0
+    if rows > 2:
         indices[2].fill_(-1)
 
     def check(outputs):
@@ -422,7 +425,7 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode(rows, with_sink, with_length):
     op = flaggems_vllm.flash_mla_sparse_fwd
     args = q, kv, indices, 0.0625, 512, sink, length
     check(op(*args))
-    if rows == 7:
+    if rows in (7, 32):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output = op(*args)
@@ -432,6 +435,26 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode(rows, with_sink, with_length):
         indices.copy_(indices.flip(-1))
         graph.replay()
         check(output)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available(),
+    reason="MetaX C550 required",
+)
+def test_flash_mla_sparse_fwd_metax_hq8_b16_uses_generic(monkeypatch):
+    device = flaggems_vllm.device
+    if "c550" not in torch.cuda.get_device_name(device).lower():
+        pytest.skip("MetaX C550 required")
+
+    backend = inspect.getmodule(flaggems_vllm.flash_mla_sparse_fwd.__code__)
+    q = torch.empty((16, 8, 576), device=device, dtype=torch.bfloat16)
+    kv = torch.empty((1, 1, 576), device=device, dtype=q.dtype)
+    indices = torch.empty((16, 1, 2048), device=device, dtype=torch.int32)
+    sentinel = object()
+    monkeypatch.setattr(backend, "_generic", lambda *args: sentinel)
+
+    assert flaggems_vllm.flash_mla_sparse_fwd(q, kv, indices, 0.0625) is sentinel
 
 
 @pytest.mark.flash_mla_sparse_fwd
