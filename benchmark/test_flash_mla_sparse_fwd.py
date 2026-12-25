@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import inspect
 import math
 import random
 from typing import List
@@ -273,8 +274,7 @@ class FlashmlaSparseBenchmark(base.Benchmark):
 class MetaxHq8DecodeBenchmark(base.Benchmark):
     def __init__(self, native_sparse_fwd, reference):
         self.reference = reference
-        baseline = self._native_hq8 if reference == "native" else self._alternate_hq8
-        super().__init__("flash_mla_sparse_fwd", baseline, [torch.bfloat16])
+        super().__init__("flash_mla_sparse_fwd", self._native_hq8, [torch.bfloat16])
         self.native_sparse_fwd = native_sparse_fwd
         self.set_gems(flaggems_vllm.flash_mla_sparse_fwd)
 
@@ -335,23 +335,19 @@ class MetaxHq8DecodeBenchmark(base.Benchmark):
             )
             yield q, kv, indices, 0.0625, {"attn_sink": sink, "topk_length": length}
 
-    @staticmethod
-    def _alternate_hq8(q, kv, indices, sm_scale, *, attn_sink, topk_length):
-        from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd import (
-            _MAX_SPLIT_ROWS,
-            _launch_hq8_decode,
-        )
+    def get_latency(self, op, *args, **kwargs):
+        if op is not self.torch_op or self.reference == "native":
+            return super().get_latency(op, *args, **kwargs)
 
-        # Compare with the path the dispatcher did not select for this batch.
-        return _launch_hq8_decode(
-            q,
-            kv,
-            indices,
-            sm_scale,
-            attn_sink,
-            topk_length,
-            tiled=q.shape[0] <= _MAX_SPLIT_ROWS,
-        )
+        # Measure the other route through the same public operator. Adjust the
+        # split threshold outside the timed loop and restore it after the call.
+        # The wrapper inherits the generic function's __module__ via @wraps.
+        backend = inspect.getmodule(self.gems_op.__code__)
+        rows = args[0].shape[0]
+        threshold = 0 if rows <= backend._MAX_SPLIT_ROWS else rows
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(backend, "_MAX_SPLIT_ROWS", threshold)
+            return super().get_latency(self.gems_op, *args, **kwargs)
 
     def _native_hq8(self, q, kv, indices, sm_scale, *, attn_sink, topk_length):
         self._padded_q[:, :8].copy_(q)

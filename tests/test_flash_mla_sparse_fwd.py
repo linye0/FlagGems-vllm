@@ -16,7 +16,6 @@ import dataclasses
 import inspect
 import math
 import random
-from importlib import import_module
 from typing import List, Optional, Tuple
 
 import pytest
@@ -382,10 +381,10 @@ def test_flash_mla_sparse_fwd_metax_hq8_decode(
     device = flaggems_vllm.device
     if "c550" not in torch.cuda.get_device_name(device).lower():
         pytest.skip("MetaX C550 required")
-    backend = import_module(
-        "flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd"
-    )
+    # The wrapper inherits the generic function's __module__ via @wraps.
+    backend = inspect.getmodule(flaggems_vllm.flash_mla_sparse_fwd.__code__)
     assert flaggems_vllm.flash_mla_sparse_fwd is backend.flash_mla_sparse_fwd
+    assert hasattr(backend, "_tiled_partial")
     launch = backend._launch_hq8_decode
     routes = []
 
