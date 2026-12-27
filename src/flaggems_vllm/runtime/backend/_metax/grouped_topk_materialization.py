@@ -8,10 +8,11 @@ import triton.language as tl
 from flaggems_vllm.utils import tl_extra_shim
 
 _materialized_sigmoid_exp2 = tl_extra_shim.exp2
-_EXPERTS = 896
-_TOPK = 16
-_SCALE = 1.0
 _MAX_ROWS = 4096
+_PROFILES = {
+    (896, 16): (1.0, (torch.float32, torch.bfloat16)),
+    (256, 8): (2.827, (torch.float32,)),
+}
 
 
 @triton.jit
@@ -119,16 +120,15 @@ def materialized_topk(
     is_padding,
 ):
     rows, experts = scores.shape
+    scale, dtypes = _PROFILES.get((experts, topk), (None, ()))
     if not (
         scoring_func == 1
         and n_group == topk_group == 1
-        and topk == _TOPK
         and renormalize
-        and factor == _SCALE
-        and experts == _EXPERTS
         and 1 <= rows <= _MAX_ROWS
-        and scores.dtype in (torch.float32, torch.bfloat16)
-        and bias.dtype in (torch.float32, torch.bfloat16)
+        and scores.dtype in dtypes
+        and bias.dtype in dtypes
+        and factor == scale
         and scores.is_cuda
         and bias.device == scores.device
         and scores.stride(1) == 1
@@ -136,8 +136,9 @@ def materialized_topk(
         and bias.is_contiguous()
     ):
         raise NotImplementedError(
-            f"fp32_then_input requires group1/E{_EXPERTS}/top{_TOPK}, "
-            f"renormalization with scale {_SCALE}, FP32/BF16 and 1..{_MAX_ROWS} rows"
+            f"fp32_then_input requires single-group renormalized sigmoid and "
+            f"1..{_MAX_ROWS} rows: E896/Top16/scale 1.0 with FP32/BF16, "
+            "or E256/Top8/scale 2.827 with FP32 scores and bias"
         )
     values = torch.empty((rows, topk), dtype=torch.float32, device=scores.device)
     indices = torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
@@ -151,7 +152,7 @@ def materialized_topk(
         experts,
         scores.stride(0),
         True,
-        _SCALE,
+        scale,
         triton.next_power_of_2(experts),
         True,
         num_warps=4,
