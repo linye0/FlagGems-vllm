@@ -1704,7 +1704,7 @@ def grouped_topk(
     and scale 2.827 with FP32 scores and bias. Unsupported configurations of
     this mode raise NotImplementedError.
     """
-    logger.debug("GEMS GROUPED TOPK")
+    logger.debug("GEMS GROUPED_TOPK")
     if scores.ndim != 2:
         raise ValueError("scores must be a 2D Tensor")
     num_tokens, num_experts = scores.shape

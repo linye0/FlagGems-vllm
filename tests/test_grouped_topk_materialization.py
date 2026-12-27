@@ -6,6 +6,7 @@ import torch
 
 from flaggems_vllm import grouped_topk, runtime
 
+from . import accuracy_utils as utils
 from .grouped_topk_materialization_utils import (
     assert_exact,
     candidate,
@@ -137,11 +138,13 @@ def _assert_top8_matches(scores, bias, actual, padding=None):
 
 @pytest.mark.grouped_topk
 @pytest.mark.parametrize("rows", [1, 17, 69, 1024, 2048, 4096])
-def test_materialized_top8_random(rows):
+def test_materialized_top8_random(rows, caplog):
     torch.manual_seed(3771 + rows)
     scores = torch.randn(rows, 256, device="cuda", dtype=torch.float32)
     bias = torch.randn(256, device="cuda", dtype=torch.float32) * 0.03
-    values, indices = candidate_top8(scores, bias)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(grouped_topk)):
+        values, indices = candidate_top8(scores, bias)
+    assert f"{utils.gems_log_prefix(grouped_topk)} GROUPED_TOPK" in caplog.messages
     _assert_top8_matches(scores, bias, (values, indices))
     torch.testing.assert_close(
         values.sum(dim=-1),
